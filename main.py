@@ -8,8 +8,30 @@ Endpoints:
   POST /predict/sono/bulk      → multiple images → JSON list (pred, conf, flag)
 """
 
-import os, io, base64, warnings, tempfile
+import os, io, base64, warnings, tempfile, sys, secrets, time
+import logging
 from pathlib import Path
+
+
+def _log_uncaught_exception(exception_type, exception, traceback):
+    log_path = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "MMBCNet" / "app.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(
+            filename=str(log_path),
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(message)s",
+        )
+        logging.critical(
+            "Unhandled MMBCNet startup error.",
+            exc_info=(exception_type, exception, traceback),
+        )
+    except OSError:
+        pass
+
+
+sys.excepthook = _log_uncaught_exception
+
 import numpy as np
 import cv2
 import torch
@@ -29,11 +51,15 @@ from pytorch_grad_cam import GradCAMPlusPlus
 from pytorch_grad_cam.utils.image import show_cam_on_image
 from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 from skimage.filters import threshold_otsu
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
 from contextlib import asynccontextmanager
 from typing import List
+from local_auth import LocalAuthStore, default_user_store_path
 try:
     import pydicom
     from pydicom.pixel_data_handlers.util import apply_voi_lut
@@ -134,15 +160,19 @@ def _dicom_to_jpeg(raw: bytes, ds=None):
 
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 MAMMO_CKPT_PATH = os.getenv("MAMMO_CKPT_PATH", str(BASE_DIR / "phase2-epoch=09-val_auc=0.9036.ckpt"))
 SONO_MODEL_PATH  = os.getenv("SONO_MODEL_PATH",  str(BASE_DIR / "Frozen92.16.keras"))
+USER_STORE = LocalAuthStore(default_user_store_path())
+ACTIVE_SESSIONS: dict[str, dict[str, str]] = {}
+BEARER_AUTH = HTTPBearer(auto_error=False)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 MAMMO_CLASSES  = ["Normal", "Benign", "Suspicious Malignant", "Malignant"]
 SONO_CLASSES   = ["Benign", "Malignant", "Normal"]
 MAMMO_IMG_SIZE = 512
 DEVICE         = "cuda" if torch.cuda.is_available() else "cpu"
+LAST_REQUEST_AT = time.monotonic()
 
 TARGET_MEAN   = 26.0
 TARGET_STD    = 49.0
@@ -270,6 +300,8 @@ async def lifespan(app: FastAPI):
     )
     print(f"[startup] Sono model loaded  | input={SONO_IMG_SIZE}px | gradcam++={sono_last_conv_layer}")
 
+    global LAST_REQUEST_AT
+    LAST_REQUEST_AT = time.monotonic()
     yield
 
     print("[shutdown] Models released.")
@@ -294,6 +326,84 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def track_local_activity(request, call_next):
+    global LAST_REQUEST_AT
+    LAST_REQUEST_AT = time.monotonic()
+    return await call_next(request)
+
+
+class RegisterRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=20)
+    full_name: str = Field(min_length=1, max_length=120)
+    designation: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+def require_authenticated_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(BEARER_AUTH),
+) -> dict[str, str]:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=401,
+            detail="Sign in is required to use this feature.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    user = ACTIVE_SESSIONS.get(credentials.credentials)
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
+
+
+@app.post("/auth/register", status_code=201)
+def register_user(request: RegisterRequest):
+    try:
+        user = USER_STORE.register(
+            request.title,
+            request.full_name,
+            request.designation,
+            request.email,
+            request.password,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"user": user}
+
+
+@app.post("/auth/login")
+def login_user(request: LoginRequest):
+    user = USER_STORE.authenticate(request.email, request.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    token = secrets.token_urlsafe(32)
+    ACTIVE_SESSIONS[token] = user
+    return {"token": token, "user": user}
+
+
+@app.get("/auth/me")
+def get_current_user(user: dict[str, str] = Depends(require_authenticated_user)):
+    return {"user": user}
+
+
+@app.post("/auth/logout")
+def logout_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(BEARER_AUTH),
+):
+    if credentials is not None:
+        ACTIVE_SESSIONS.pop(credentials.credentials, None)
+    return {"status": "signed out"}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -697,7 +807,10 @@ def cam_to_base64(cam_image: np.ndarray) -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.post("/predict/mammo")
-async def predict_mammo(file: UploadFile = File(...)):
+async def predict_mammo(
+    file: UploadFile = File(...),
+    _user: dict[str, str] = Depends(require_authenticated_user),
+):
     """Single mammogram → prediction + confidence + flag + Grad-CAM++ image (base64 PNG).
     Accepts JPEG/PNG images or DICOM (.dcm) files."""
     raw = await file.read()
@@ -743,7 +856,10 @@ async def predict_mammo(file: UploadFile = File(...)):
 
 
 @app.post("/predict/sono")
-async def predict_sono(file: UploadFile = File(...)):
+async def predict_sono(
+    file: UploadFile = File(...),
+    _user: dict[str, str] = Depends(require_authenticated_user),
+):
     """Single sonogram → prediction + confidence + flag + Grad-CAM++ image (base64 PNG).
     Accepts JPEG/PNG images or DICOM (.dcm) files."""
     raw = await file.read()
@@ -786,7 +902,10 @@ async def predict_sono(file: UploadFile = File(...)):
 
 
 @app.post("/predict/mammo/bulk")
-async def predict_mammo_bulk(files: List[UploadFile] = File(...)):
+async def predict_mammo_bulk(
+    files: List[UploadFile] = File(...),
+    _user: dict[str, str] = Depends(require_authenticated_user),
+):
     """Multiple mammograms → JSON list of (prediction, confidence, flagged). No Grad-CAM."""
     results = []
     for f in files:
@@ -815,7 +934,10 @@ async def predict_mammo_bulk(files: List[UploadFile] = File(...)):
 
 
 @app.post("/predict/sono/bulk")
-async def predict_sono_bulk(files: List[UploadFile] = File(...)):
+async def predict_sono_bulk(
+    files: List[UploadFile] = File(...),
+    _user: dict[str, str] = Depends(require_authenticated_user),
+):
     """Multiple sonograms → JSON list of (prediction, confidence, flagged). No Grad-CAM."""
     results = []
     for f in files:
@@ -854,3 +976,10 @@ def health():
         "device"        : DEVICE,
         "sono_img_size" : SONO_IMG_SIZE,
     }
+
+
+FRONTEND_DIR = BASE_DIR / "web"
+if not FRONTEND_DIR.is_dir():
+    FRONTEND_DIR = BASE_DIR / "dist"
+if (FRONTEND_DIR / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

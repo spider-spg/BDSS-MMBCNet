@@ -1,12 +1,24 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import Dashboard from './Dashboard';
+import { apiBase, clearAuthToken, readAuthToken, saveAuthToken } from './api';
 
 type AuthView = 'create-account' | 'sign-in';
 type AppView = 'auth' | 'dashboard';
 
-const logoUrl =
-  'https://lh3.googleusercontent.com/aida-public/AB6AXuDcwAXTnkJLapyxW105pHS_y8Z1HmakRh-rPHCc26mqqYFG8z1_c6oamw2yK2K0DarSyx647JIpwVvNf6a-UBeUNKViQ1-x2eZrLyzDaa7JpCJeQfYFncrTIi9rgR4lU_51RA-ctYeS76vPvgYTqi2llalvz1zuMHmWJ1O3SXWcY9hwkyTpf266Ys2S94ksagsYgRJi_BAIvuHLVIUSTeA0QcT_5LttLA-F6XjcFJbeunfSNQEI0hRN_kkXXe6rYAfxNA5fB6h60Rg';
+type UserProfile = {
+  title: string;
+  full_name: string;
+  designation: string;
+  email: string;
+};
+
+type AuthResponse = {
+  token: string;
+  user: UserProfile;
+};
+
+const logoUrl = '/assets/auth-logo.png';
 
 function PageShell({ children }: { children: ReactNode }) {
   return <div className="grid min-h-screen place-items-center bg-[#faf8ff] p-6 text-[#1a1b23] antialiased sm:p-8">{children}</div>;
@@ -117,6 +129,8 @@ function SelectField({
 function App() {
   const [appView, setAppView] = useState<AppView>('auth');
   const [view, setView] = useState<AuthView>('create-account');
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
 
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -135,6 +149,38 @@ function App() {
   const [signupBusy, setSignupBusy] = useState(false);
   const [signupSuccess, setSignupSuccess] = useState(false);
 
+  useEffect(() => {
+    const savedToken = readAuthToken();
+    if (!savedToken) {
+      return;
+    }
+
+    let active = true;
+    fetch(`${apiBase}/auth/me`, {
+      headers: { Authorization: `Bearer ${savedToken}` },
+    })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error('Saved session is no longer valid.');
+        }
+        return (await response.json()) as { user: UserProfile };
+      })
+      .then(({ user }) => {
+        if (active) {
+          setCurrentUser(user);
+          setAuthToken(savedToken);
+          setAppView('dashboard');
+        }
+      })
+      .catch(() => {
+        clearAuthToken();
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const loginCanSubmit = useMemo(() => loginEmail.trim().length > 0 && loginPassword.trim().length > 0 && !loginBusy, [loginBusy, loginEmail, loginPassword]);
   const signupCanSubmit = useMemo(
     () =>
@@ -148,7 +194,7 @@ function App() {
     [confirmPassword, designation, fullName, signupBusy, signupEmail, signupPassword, title],
   );
 
-  const submitLogin = () => {
+  const submitLogin = async () => {
     if (!loginEmail.trim() || !loginPassword.trim()) {
       setLoginError('Please enter your credentials.');
       return;
@@ -158,20 +204,36 @@ function App() {
     setLoginBusy(true);
     setLoginSuccess(false);
 
-    window.setTimeout(() => {
+    try {
+      const response = await fetch(`${apiBase}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: loginEmail, password: loginPassword }),
+      });
+      const payload = (await response.json().catch(() => null)) as (AuthResponse & { detail?: string }) | null;
+      if (!response.ok || !payload?.token || !payload.user) {
+        throw new Error(payload?.detail ?? 'Unable to sign in. Please try again.');
+      }
+
+      saveAuthToken(payload.token, rememberMe);
+      setAuthToken(payload.token);
+      setCurrentUser(payload.user);
       setLoginSuccess(true);
+      setLoginEmail('');
+      setLoginPassword('');
       window.setTimeout(() => {
         setLoginBusy(false);
         setLoginSuccess(false);
-        setLoginEmail('');
-        setLoginPassword('');
         setRememberMe(false);
         setAppView('dashboard');
-      }, 1800);
-    }, 900);
+      }, 900);
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : 'Unable to sign in. Please try again.');
+      setLoginBusy(false);
+    }
   };
 
-  const submitSignup = () => {
+  const submitSignup = async () => {
     if (!title.trim() || !fullName.trim() || !designation.trim() || !signupEmail.trim() || !signupPassword.trim() || !confirmPassword.trim()) {
       setSignupError('Please fill in all fields.');
       return;
@@ -186,23 +248,62 @@ function App() {
     setSignupBusy(true);
     setSignupSuccess(false);
 
-    window.setTimeout(() => {
+    try {
+      const response = await fetch(`${apiBase}/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          full_name: fullName,
+          designation,
+          email: signupEmail,
+          password: signupPassword,
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
+      if (!response.ok) {
+        throw new Error(payload?.detail ?? 'Unable to create account. Please try again.');
+      }
+
       setSignupSuccess(true);
+      setLoginEmail(signupEmail);
       window.setTimeout(() => {
         setSignupBusy(false);
         setSignupSuccess(false);
-        setTitle('Dr.');
-        setFullName('');
-        setDesignation('');
-        setSignupEmail('');
         setSignupPassword('');
         setConfirmPassword('');
-      }, 1800);
-    }, 900);
+        setView('sign-in');
+      }, 900);
+    } catch (error) {
+      setSignupError(error instanceof Error ? error.message : 'Unable to create account. Please try again.');
+      setSignupBusy(false);
+    }
   };
 
   if (appView === 'dashboard') {
-    return <Dashboard onSignOut={() => setAppView('auth')} />;
+    if (!currentUser || !authToken) {
+      return null;
+    }
+    return (
+      <Dashboard
+        user={currentUser}
+        authToken={authToken}
+        onSignOut={() => {
+          void fetch(`${apiBase}/auth/logout`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${authToken}` },
+          }).catch((error: unknown) => {
+            console.error('Unable to revoke the local session:', error);
+          });
+          clearAuthToken();
+          setCurrentUser(null);
+          setAuthToken(null);
+          setLoginSuccess(false);
+          setAppView('auth');
+          setView('sign-in');
+        }}
+      />
+    );
   }
 
   return (

@@ -1,10 +1,15 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import type { ReactNode, ChangeEvent, DragEvent } from 'react';
+import { apiBase } from './api';
 
-const logoUrl =
-  'https://lh3.googleusercontent.com/aida-public/AB6AXuDOZrcFB16kxK0xFc2gjIrv9NjV6bK0QnKtKG4Z5gWXkRv6bUOK-vm07VWqp2Fxy9K-lp1a-riq77Bh932mbjeVBzbX9yMdE7TyzdaiVWCo1glLtVIkSIJGtap67k_3hnIoQhXNX5v204IgLPHbXUN1dHObtXYQEUoFoh2BEoXmhxsrEa_AaBUXYytAtWpWjlbqFueuxJEM9W9AlSIrc_BOlO7YUsdoS6xe-aP713aR0niSU9UlC7d5V8gEoJhFggUm_5c-5Gq-_Qs';
+const logoUrl = '/assets/dashboard-logo.png';
 
-const apiBase = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000').replace(/\/$/, '');
+type UserProfile = {
+  title: string;
+  full_name: string;
+  designation: string;
+  email: string;
+};
 
 type Modality = 'mammo' | 'sono';
 
@@ -58,7 +63,15 @@ function Panel({ title, icon, children, className = '' }: { title: string; icon?
   );
 }
 
-function Dashboard({ onSignOut }: { onSignOut: () => void }) {
+function Dashboard({
+  user,
+  authToken,
+  onSignOut,
+}: {
+  user: UserProfile;
+  authToken: string;
+  onSignOut: () => void;
+}) {
   const [profileOpen, setProfileOpen] = useState(false);
   const [previewExpanded, setPreviewExpanded] = useState(false);
   const [modality, setModality] = useState<Modality>('mammo');
@@ -82,21 +95,26 @@ function Dashboard({ onSignOut }: { onSignOut: () => void }) {
 
   useEffect(() => {
     let active = true;
-    fetch(`${apiBase}/health`)
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error('unhealthy'))))
-      .then(() => {
-        if (active) {
-          setHealth('ok');
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setHealth('down');
-        }
-      });
+    const checkHealth = () => {
+      fetch(`${apiBase}/health`)
+        .then((response) => (response.ok ? response.json() : Promise.reject(new Error('unhealthy'))))
+        .then(() => {
+          if (active) {
+            setHealth('ok');
+          }
+        })
+        .catch(() => {
+          if (active) {
+            setHealth('down');
+          }
+        });
+    };
+    checkHealth();
+    const heartbeat = window.setInterval(checkHealth, 30_000);
 
     return () => {
       active = false;
+      window.clearInterval(heartbeat);
     };
   }, []);
 
@@ -165,6 +183,7 @@ function Dashboard({ onSignOut }: { onSignOut: () => void }) {
 
       const response = await fetch(`${apiBase}/predict/${modality}`, {
         method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
         body: formData,
       });
 
@@ -233,8 +252,8 @@ function Dashboard({ onSignOut }: { onSignOut: () => void }) {
             className="flex items-center gap-3 rounded px-1 py-1 text-left transition hover:bg-[#f3f2fe]"
           >
             <div className="flex flex-col items-end leading-tight">
-              <span className="font-semibold text-[14px] text-[#2c2f3a]">Welcome, Dr. Priya Sharma</span>
-              <span className="mt-1 rounded bg-[#e8e7f3] px-2 py-[2px] text-[12px] font-semibold text-[#5c6274]">Radiologist</span>
+              <span className="font-semibold text-[14px] text-[#2c2f3a]">Welcome, {user.title} {user.full_name}</span>
+              <span className="mt-1 rounded bg-[#e8e7f3] px-2 py-[2px] text-[12px] font-semibold text-[#5c6274]">{user.designation}</span>
             </div>
             <div className="flex h-8 w-8 items-center justify-center overflow-hidden rounded-full border border-[#c4c5d7] bg-[#e8e7f3] text-[#434655]">
               <span className="material-symbols-outlined text-[18px]">person</span>
@@ -244,13 +263,13 @@ function Dashboard({ onSignOut }: { onSignOut: () => void }) {
           {profileOpen ? (
             <div className="absolute right-0 top-[calc(100%+10px)] z-20 w-72 overflow-hidden rounded border border-[#c4c5d7] bg-white shadow-[0_14px_32px_rgba(17,24,39,0.14)]">
               <div className="border-b border-[#c4c5d7] bg-[#f9fafb] px-4 py-3">
-                <div className="text-[14px] font-semibold text-[#1a1b23]">Dr. Priya Sharma</div>
-                <div className="mt-1 text-[12px] text-[#575e70]">priya.sharma@clinic.com</div>
+                <div className="text-[14px] font-semibold text-[#1a1b23]">{user.title} {user.full_name}</div>
+                <div className="mt-1 text-[12px] text-[#575e70]">{user.email}</div>
               </div>
               <div className="space-y-1 px-4 py-3 text-[13px] text-[#434655]">
                 <div className="flex justify-between gap-4">
                   <span className="text-[#747686]">Role</span>
-                  <span className="font-semibold text-[#1a1b23]">Radiologist</span>
+                  <span className="font-semibold text-[#1a1b23]">{user.designation}</span>
                 </div>
                 <div className="flex justify-between gap-4">
                   <span className="text-[#747686]">Department</span>
@@ -670,6 +689,9 @@ function Dashboard({ onSignOut }: { onSignOut: () => void }) {
           ) : null}
         </main>
       </div>
+      <footer className="shrink-0 border-t border-[#c4c5d7] bg-white px-4 py-2 text-center text-[11px] leading-relaxed text-[#575e70]">
+        For research and educational support only—not medical advice or a substitute for professional diagnosis. All results require review by a qualified clinician.
+      </footer>
     </div>
   );
 }

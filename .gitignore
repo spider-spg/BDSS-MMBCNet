@@ -1,6 +1,8 @@
 # Node dependencies
 node_modules/
 dist/
+release/
+build/
 .env
 .env.local
 
